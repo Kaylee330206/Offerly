@@ -1,4 +1,5 @@
 import type { Settings } from '../types';
+import { normalizeBaseUrl } from './models';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -17,29 +18,100 @@ export function buildRequestBody(settings: Settings, system: string, user: strin
   };
 }
 
+export function describeHttpError(status: number, text: string, url: string): string {
+  if (status === 401) return 'API Key 无效（401），请检查 Key 是否填写正确、是否属于当前选择的服务商。';
+  if (status === 403) return '请求被拒绝（403）：请检查 Key 权限、账户余额，或网络/代理是否拦截了该请求。';
+  if (status === 404) return `接口地址不存在（404）：请检查 API 地址是否正确（当前：${url}）。`;
+  if (status === 429) return '请求过于频繁或额度不足（429），请稍后重试或检查账户余额。';
+  if (status >= 500) return `服务商暂时不可用（${status}），请稍后重试。`;
+  return `请求失败（${status}）：${text.slice(0, 200)}`;
+}
+
+interface LlmTestResult {
+  ok: boolean;
+  status?: number;
+  text?: string;
+  error?: string;
+}
+
+interface LlmStreamResult {
+  ok: boolean;
+  full?: string;
+  status?: number;
+  text?: string;
+  error?: string;
+  aborted?: boolean;
+}
+
+interface LlmBridge {
+  test?: (p: { url: string; apiKey: string; model: string }) => Promise<LlmTestResult>;
+  stream?: (p: { id: string; url: string; apiKey: string; body: unknown }) => Promise<LlmStreamResult>;
+  abort?: (id: string) => void;
+  onDelta?: (cb: (msg: { id: string; delta: string }) => void) => () => void;
+}
+
+function getBridge(): LlmBridge | undefined {
+  return (window as unknown as { offerly?: { llm?: LlmBridge } }).offerly?.llm;
+}
+
+function randomId(): string {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export async function testConnection(
   settings: Settings,
 ): Promise<{ ok: boolean; error?: string }> {
+  const apiKey = settings.apiKey.trim();
+  const model = settings.model.trim();
+  if (!apiKey) return { ok: false, error: '请先填写 API Key。' };
+  if (!model) return { ok: false, error: '请先填写模型名称。' };
+
+  const base = normalizeBaseUrl(settings.baseUrl, model);
+  const endpoint = `${base}/chat/completions`;
+  const bridge = getBridge();
+
+  // Electron 中优先走主进程请求，避免 file:// 环境下的 CORS / 代理差异
+  if (bridge?.test) {
+    try {
+      const res = await bridge.test({ url: base, apiKey, model });
+      if (res.ok) return { ok: true };
+      if (res.status) return { ok: false, error: describeHttpError(res.status, res.text || '', endpoint) };
+      return {
+        ok: false,
+        error: `Failed to fetch：无法连接 ${endpoint}。请检查 API 地址是否正确、网络/代理是否可用；若使用 OpenAI 兼容服务，请确认地址需要带 /v1。`,
+      };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || '测试失败，请检查网络或 API 地址。' };
+    }
+  }
+
   try {
-    const res = await fetch(`${settings.baseUrl}/chat/completions`, {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: settings.model,
+        model,
         messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 1,
+        max_tokens: 4,
         stream: false,
       }),
       signal: AbortSignal.timeout(15000),
     });
     if (res.ok) return { ok: true };
     const text = await res.text().catch(() => '');
-    return { ok: false, error: `HTTP ${res.status}：${text.slice(0, 120)}` };
+    return { ok: false, error: describeHttpError(res.status, text, endpoint) };
   } catch (e: any) {
-    return { ok: false, error: e?.message || '网络异常，请检查 API 地址' };
+    return {
+      ok: false,
+      error:
+        `Failed to fetch：无法连接 ${endpoint}。请检查 API 地址是否正确、网络/代理是否可用；若使用 OpenAI 兼容服务，请确认地址需要带 /v1。` +
+        (e?.message ? `（${e.message}）` : ''),
+    };
   }
 }
 
@@ -50,35 +122,63 @@ export async function streamAnswer(
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
 ): Promise<string> {
+  const apiKey = settings.apiKey.trim();
+  const model = settings.model.trim();
+  if (!apiKey) throw new Error('尚未配置 API Key，请先在「设置 → 大模型接入」中填写。');
+  if (!model) throw new Error('尚未填写模型名称，请先在「设置 → 大模型接入」中配置模型。');
+
+  const base = normalizeBaseUrl(settings.baseUrl, model);
+  const endpoint = `${base}/chat/completions`;
+  const body = buildRequestBody({ ...settings, apiKey, model }, system, user);
+  const bridge = getBridge();
+
+  if (bridge?.stream) {
+    const id = randomId();
+    const off = bridge.onDelta?.((msg) => {
+      if (msg.id === id && msg.delta) onDelta(msg.delta);
+    });
+    const onAbort = () => bridge.abort?.(id);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await bridge.stream({ id, url: base, apiKey, body });
+      if (res.aborted || signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (!res.ok) {
+        if (res.status) throw new Error(describeHttpError(res.status, res.text || '', endpoint));
+        throw new Error(
+          `无法连接大模型 API（${endpoint}）：网络异常，或被代理/安全策略拦截。请检查 API 地址、网络环境后重试。`,
+        );
+      }
+      return res.full || '';
+    } finally {
+      off?.();
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  // 浏览器 / 网页模式回退：直接 fetch
   let res: Response;
   try {
-    res = await fetch(`${settings.baseUrl}/chat/completions`, {
+    res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(buildRequestBody(settings, system, user)),
+      body: JSON.stringify(body),
       signal,
     });
   } catch (e: any) {
     if (e?.name === 'AbortError') throw e;
     throw new Error(
-      '无法连接 DeepSeek API：网络异常，或被公司安全策略/代理拦截。请更换网络环境（如个人热点），或在安全管控中将该域名加白。',
+      `无法连接大模型 API（${endpoint}）：网络异常，或被代理/安全策略拦截。请检查 API 地址与网络环境后重试。`,
     );
   }
 
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => '');
-    if (res.status === 401) {
-      throw new Error('API Key 无效（401），请在设置中检查 Key 是否正确。');
-    }
-    if (res.status === 403) {
-      throw new Error(
-        '请求被拒绝（403）：该域名可能被公司安全策略/代理拦截（云壳-防护记录-域名拦截）。请放行该域名或更换网络环境。',
-      );
-    }
-    throw new Error(`DeepSeek 请求失败（${res.status}）：${text.slice(0, 200)}`);
+    throw new Error(describeHttpError(res.status, text, endpoint));
   }
 
   const reader = res.body.getReader();

@@ -6,7 +6,7 @@ dist/
 .vite/
 __pycache__/
 *.pyc
-.qoder-input-files/
+.qoder-*/
 .env
 .env.*
 

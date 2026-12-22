@@ -162,6 +162,99 @@ ipcMain.handle('kb:fetchUrl', async (_e, url) => {
   }
 });
 
+// ---------- 大模型请求代理（主进程发起，避免 file:// 页面受 CORS 限制） ----------
+const llmStreams = new Map();
+
+function isHttpUrl(u) {
+  return typeof u === 'string' && /^https?:\/\//i.test(u);
+}
+
+ipcMain.handle('llm:test', async (_e, payload) => {
+  const { url, apiKey, model } = payload || {};
+  if (!isHttpUrl(url) || !apiKey || !model) return { ok: false, error: '参数不完整' };
+  try {
+    const res = await fetch(`${url}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 4,
+        stream: false,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (res.ok) return { ok: true };
+    const text = await res.text().catch(() => '');
+    return { ok: false, status: res.status, text: text.slice(0, 500) };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+ipcMain.handle('llm:stream', async (event, payload) => {
+  const { id, url, apiKey, body } = payload || {};
+  if (!id || !isHttpUrl(url) || !apiKey || !body) return { ok: false, error: '参数不完整' };
+  const ctrl = new AbortController();
+  llmStreams.set(id, ctrl);
+  try {
+    const res = await fetch(`${url}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '');
+      return { ok: false, status: res.status, text: text.slice(0, 500) };
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let full = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (data === '[DONE]') return { ok: true, full };
+        try {
+          const json = JSON.parse(data);
+          const delta = json.choices?.[0]?.delta?.content;
+          if (delta) {
+            full += delta;
+            if (!event.sender.isDestroyed()) event.sender.send('llm:delta', { id, delta });
+          }
+        } catch {
+          // 忽略不完整的 JSON 行
+        }
+      }
+    }
+    return { ok: true, full };
+  } catch (e) {
+    if (ctrl.signal.aborted) return { ok: false, aborted: true };
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    llmStreams.delete(id);
+  }
+});
+
+ipcMain.on('llm:abort', (_e, id) => {
+  const ctrl = llmStreams.get(id);
+  if (ctrl) ctrl.abort();
+});
+
 // ---------- 窗口 ----------
 function createWindow() {
   const win = new BrowserWindow({

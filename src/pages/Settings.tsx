@@ -3,8 +3,15 @@ import type { Settings as SettingsType, Theme } from '../types';
 import type { Route } from '../lib/nav';
 import { SETTINGS_SECTIONS } from '../lib/nav';
 import { testConnection } from '../lib/deepseek';
+import {
+  PROVIDERS,
+  ALL_MODEL_IDS,
+  CUSTOM_MODEL_VALUE,
+  findProviderByModel,
+  defaultBaseUrlForModel,
+} from '../lib/models';
 
-const MODEL_PRESETS = ['deepseek-chat', 'deepseek-reasoner'];
+const KNOWN_BASE_URLS = PROVIDERS.map((p) => p.baseUrl).filter(Boolean);
 
 export function Settings({
   settings,
@@ -25,7 +32,23 @@ export function Settings({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; error?: string } | null>(null);
   const section = route.section || 'model';
-  const isCustomModel = !MODEL_PRESETS.includes(settings.model);
+  const isCustomModel = !ALL_MODEL_IDS.includes(settings.model);
+  const provider = findProviderByModel(settings.model);
+  const fallbackBaseUrl = defaultBaseUrlForModel(settings.model);
+
+  const selectModel = (value: string) => {
+    if (value === CUSTOM_MODEL_VALUE) {
+      set({ model: '' });
+      return;
+    }
+    const nextProvider = findProviderByModel(value);
+    const current = settings.baseUrl.trim().replace(/\/+$/, '');
+    const isEmptyOrPreset = !current || KNOWN_BASE_URLS.some((b) => b.replace(/\/+$/, '') === current);
+    set({
+      model: value,
+      ...(nextProvider && isEmptyOrPreset ? { baseUrl: nextProvider.baseUrl } : {}),
+    });
+  };
 
   const runTest = async () => {
     setTesting(true);
@@ -63,9 +86,10 @@ export function Settings({
 
         {section === 'model' && (
           <section className="panel">
-            <h2>大模型接入（买断制 · 自带 Key）</h2>
+            <h2>大模型接入</h2>
             <p className="muted">
-              本应用为买断制，AI 推理费用由你自行承担。填入你自己的 DeepSeek API Key，仅保存在本地，不会上传。
+              接入你自己的大模型服务，AI 推理费用由对应服务商按量计费。支持 DeepSeek、OpenAI、通义千问、智谱 GLM、Kimi、硅基流动、OpenRouter
+              等 OpenAI 兼容接口；API Key 仅保存在本地，不会上传。
             </p>
             <label className="field">
               <span>API Key</span>
@@ -73,7 +97,7 @@ export function Settings({
                 type="password"
                 className="mono"
                 value={settings.apiKey}
-                onChange={(e) => set({ apiKey: e.target.value })}
+                onChange={(e) => set({ apiKey: [REDACTED] })}
                 placeholder="sk-..."
                 autoComplete="off"
               />
@@ -81,12 +105,19 @@ export function Settings({
             <label className="field">
               <span>模型</span>
               <select
-                value={isCustomModel ? '__custom' : settings.model}
-                onChange={(e) => set({ model: e.target.value === '__custom' ? '' : e.target.value })}
+                value={isCustomModel ? CUSTOM_MODEL_VALUE : settings.model}
+                onChange={(e) => selectModel(e.target.value)}
               >
-                <option value="deepseek-chat">deepseek-chat（推荐 · 快 · 成本低）</option>
-                <option value="deepseek-reasoner">deepseek-reasoner（深度推理）</option>
-                <option value="__custom">自定义兼容模型…</option>
+                {PROVIDERS.map((p) => (
+                  <optgroup key={p.id} label={p.name}>
+                    {p.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+                <option value={CUSTOM_MODEL_VALUE}>自定义兼容模型…</option>
               </select>
             </label>
             {isCustomModel && (
@@ -97,7 +128,15 @@ export function Settings({
             )}
             <label className="field">
               <span>API 地址</span>
-              <input className="mono" value={settings.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })} />
+              <input
+                className="mono"
+                value={settings.baseUrl}
+                onChange={(e) => set({ baseUrl: e.target.value })}
+                placeholder={fallbackBaseUrl}
+              />
+              <span className="muted" style={{ fontSize: 12 }}>
+                切换上方模型会自动填入对应服务商的默认地址；留空时使用 {fallbackBaseUrl}
+              </span>
             </label>
             <div className="test-row">
               <button className="btn" onClick={runTest} disabled={testing || !settings.apiKey.trim()}>
@@ -108,15 +147,29 @@ export function Settings({
             </div>
             <div className="guide">
               <h3>如何获取 API Key</h3>
-              <a className="btn" href="https://platform.deepseek.com/" target="_blank" rel="noreferrer">
-                前往 DeepSeek 官网注册
+              <a
+                className="btn"
+                href={provider?.keyUrl || 'https://platform.deepseek.com/'}
+                target="_blank"
+                rel="noreferrer"
+              >
+                前往 {provider?.name || '服务商'} 获取 API Key
               </a>
-              <ol className="steps">
-                <li>打开 DeepSeek 开放平台，注册并登录账号</li>
-                <li>进入左侧「API Keys」页面</li>
-                <li>点击「创建 API Key」，命名（如“Offer力”）</li>
-                <li>复制生成的 Key（sk- 开头），粘贴到上方输入框并测试连接</li>
-              </ol>
+              {provider && provider.id !== 'deepseek' ? (
+                <ol className="steps">
+                  <li>打开 {provider.name} 控制台，注册并登录账号</li>
+                  <li>进入 API Key / 密钥管理页面，创建一个新的 Key</li>
+                  <li>复制生成的 Key，粘贴到上方输入框</li>
+                  <li>确认「模型」与「API 地址」为对应服务商（一般已自动填好），点击「测试连接」</li>
+                </ol>
+              ) : (
+                <ol className="steps">
+                  <li>打开 DeepSeek 开放平台，注册并登录账号</li>
+                  <li>进入左侧「API Keys」页面</li>
+                  <li>点击「创建 API Key」，命名（如“Offer力”）</li>
+                  <li>复制生成的 Key（sk- 开头），粘贴到上方输入框并测试连接</li>
+                </ol>
+              )}
             </div>
           </section>
         )}

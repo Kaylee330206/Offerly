@@ -1,4 +1,5 @@
 import { DEFAULT_SETTINGS, type InterviewSession, type Settings } from '../types';
+import { normalizeBaseUrl } from './models';
 
 const KEY = 'offerly.settings.v1';
 const SESSIONS_KEY = 'offerly.sessions.v1';
@@ -8,7 +9,10 @@ export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+    const merged = { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+    // 兼容旧版本可能存下的空 API 地址，自动补回所选服务商 / DeepSeek 的默认地址
+    merged.baseUrl = normalizeBaseUrl(merged.baseUrl, merged.model);
+    return merged;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
