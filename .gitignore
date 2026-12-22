@@ -1,0 +1,14 @@
+node_modules/
+.venv/
+dist/
+*.log
+.DS_Store
+.vite/
+__pycache__/
+*.pyc
+.qoder-input-files/
+.env
+.env.*
+
+# 语音模型（约 240MB，随包下载，不入 git）
+resources/models/
